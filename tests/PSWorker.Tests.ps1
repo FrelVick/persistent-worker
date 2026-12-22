@@ -6,8 +6,6 @@ Import-Module $modulePath -Force
 $sid = "pester-$PID"
 # This process plays Claude: its workers end with it, and no other session's sweep takes them for idle ones.
 $env:CLAUDE_PID = $PID
-# or listing the workers would make the calling session's own worker adopt this process
-$env:CLAUDE_CODE_SESSION_ID = $null
 
 # One call: its text, console stderr, warnings, errors and exit code.
 function Invoke-Probe([scriptblock]$Block, [hashtable]$With = @{}) {
@@ -180,6 +178,7 @@ try {
             $w = @(Get-Worker -All | Where-Object SessionId -eq $sid)
             $w.Count | Should Be 1
             $w[0].ProcessId | Should Be $PwLastResult.WorkerPid
+            $w[0].State | Should Be 'idle'
         }
         It 'reports a session without a worker as such' {
             Get-Worker -SessionId "none-$PID" | Should Be 'no worker for this session'
@@ -212,6 +211,33 @@ try {
             @(Get-Worker -All | Where-Object SessionId -eq $race).Count | Should Be 0
             Start-Worker -SessionId $race | Should Match '^started'
             Stop-Worker -SessionId $race | Should Match 'graceful'
+        }
+        It 'does not hand a worker to a Claude that only lists or sweeps' {
+            # a claude started from a tool call inherits the outer session id but has a pid of its own
+            $outer = "outer-$PID"; $keepId = $env:CLAUDE_CODE_SESSION_ID; $keepPid = $env:CLAUDE_PID
+            $null = Start-Worker -SessionId $outer
+            $hide = if ($IsWindows) { @{ WindowStyle = 'Hidden' } } else { @{} }
+            $inner = Start-Process pwsh -ArgumentList '-NoProfile -Command Start-Sleep 60' @hide -PassThru
+            try {
+                $env:CLAUDE_CODE_SESSION_ID = $outer; $env:CLAUDE_PID = $inner.Id
+                $null = Clear-Worker -SessionId "inner-$PID"
+                (Get-Worker -All | Where-Object SessionId -eq $outer).ParentPid | Should Be $PID
+            } finally { $env:CLAUDE_CODE_SESSION_ID = $keepId; $env:CLAUDE_PID = $keepPid; $inner.Kill() }
+            Stop-Worker -SessionId $outer | Should Match 'graceful'
+        }
+        It 'keeps a worker that does not answer in time, as its parent is unknown' {
+            $slow = "slow-$PID"
+            $null = Start-Worker -SessionId $slow
+            $id = (Get-Worker -All | Where-Object SessionId -eq $slow).ProcessId
+            Suspend-Process $id
+            $found = Get-Worker -All | Where-Object SessionId -eq $slow
+            $found.ProcessId | Should Be $id
+            $found.ParentPid | Should Be 0
+            $found.State | Should Be 'no answer'
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            Clear-Worker -SessionId $sid | Where-Object { $_ -match $slow } | Should Match '^kept .*no answer'
+            $clock.Elapsed.TotalSeconds | Should BeLessThan 10   # the hook that sweeps has 30 s
+            Stop-Worker -SessionId $slow | Should Match "force-killed $id"
         }
         It 'finds and stops a frozen worker, which cannot answer' {
             $frozen = "frozen-$PID"
@@ -256,4 +282,4 @@ try {
         }
     }
 }
-finally { Stop-Worker -SessionId $sid | Out-Null }
+finally { foreach ($name in $sid, "race-$PID", "outer-$PID", "slow-$PID", "frozen-$PID") { Stop-Worker -SessionId $name | Out-Null } }

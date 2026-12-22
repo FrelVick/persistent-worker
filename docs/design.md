@@ -50,7 +50,7 @@ a Claude restart, `--resume` included.
 | SessionStart after compact | The worker is discarded and one line says so: the conversation no longer explains what the runspace held |
 | SessionEnd, `/clear` included | The worker stops, by force if it does not answer |
 
-Every SessionStart also sweeps: a worker is stopped when its pipe or its Claude process is gone, or when it
+Every SessionStart also sweeps: a worker is stopped when its Claude process is gone, or when it
 belongs to another session under the same Claude process and is idle. Subagents carry their parent's session id
 and share its worker. Agent-team teammates were not tested.
 
@@ -99,7 +99,7 @@ Measured on one Windows 10 PC with PowerShell 7.6:
 |---|---|
 | Warm call, median of 100 | about 20 ms |
 | Side call while main is busy | 100 ms |
-| New worker answering after `Start-Worker` | 1.1-1.2 s |
+| New worker answering after `Start-Worker` | 0.9-1.2 s |
 | `Stop-Worker` with a child process | 1.4-2.3 s |
 | 2,000 new objects as a table | about 245 ms |
 

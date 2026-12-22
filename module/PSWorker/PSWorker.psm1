@@ -27,11 +27,13 @@ function Get-PipeName([string]$SessionId) { "ClaudePSWorker-$SessionId" }
 # means no worker ($null, nothing was sent); held means it is starting or its loop is occupied, and
 # the connect waits.
 # 15 s: a choice, far above the 0.9 s a worker took to start when measured.
-function Send-Request([hashtable]$Request, [int]$WaitMs, [string]$Pipe, [int]$ConnectMs = 15000) {
+function Send-Request([hashtable]$Request, [int]$WaitMs, [string]$Pipe, [int]$ConnectMs = 15000, [switch]$Look) {
     $session = $Pipe -replace '^ClaudePSWorker-', ''
     # a request to its own session's worker re-declares the live Claude process, which the worker
-    # adopts; one aimed at another session's worker never does, or that worker would die with us
-    if ($env:CLAUDE_PID -and $session -eq $env:CLAUDE_CODE_SESSION_ID) { $Request.parentPid = [int]$env:CLAUDE_PID }
+    # adopts; one aimed at another session's worker never does, or that worker would die with us.
+    # Nor does -Look, a listing or a sweep: a claude started from a tool call inherits the outer
+    # session's id, and would take the outer worker with it when it ends
+    if (-not $Look -and $env:CLAUDE_PID -and $session -eq $env:CLAUDE_CODE_SESSION_ID) { $Request.parentPid = [int]$env:CLAUDE_PID }
     # serialized before connecting: the worker allows 5 s between accept and the request line
     $line = $Request | ConvertTo-Json -Depth 8 -Compress
     $client = [System.IO.Pipes.NamedPipeClientStream]::new('.', $Pipe, [System.IO.Pipes.PipeDirection]::InOut)
@@ -89,16 +91,21 @@ function Test-WorkerAlive([string]$SessionId) {
 }
 
 # Every live worker: the pipes name the sessions, each worker says the rest itself. One that does not
-# answer is found by its command line.
+# answer is found by its command line. Its parent is then unknown (0): the command line names the
+# first one, and it may have adopted another since.
 function Get-WorkerProcess {
     $folder, $prefix = if ($IsWindows) { '\\.\pipe\', '' } else { [System.IO.Path]::GetTempPath(), 'CoreFxPipe_' }
     $start = $prefix + (Get-PipeName '')
     $sessions = [System.IO.Directory]::GetFiles($folder, "$start*") |
         ForEach-Object { [System.IO.Path]::GetFileName($_).Substring($start.Length) } | Sort-Object -Unique
     foreach ($session in $sessions) {
-        $r = Send-Request @{ op = 'ping' } 1500 (Get-PipeName $session) -ConnectMs 1800
+        $r = Send-Request @{ op = 'ping' } 1500 (Get-PipeName $session) -ConnectMs 1800 -Look
         if (-not $r) { continue }   # ended; off Windows a killed worker leaves its socket file behind
-        if ($r.ok) { [pscustomobject]@{ ProcessId = [int]$r.pid; SessionId = $session; ParentPid = [int]$r.parentPid } }
+        if ($r.ok) {
+            # a result nobody has collected yet counts as busy: a sweep must not lose it
+            $state = if (@($r.running).Count -or @($r.unclaimed).Count) { 'busy' } else { 'idle' }
+            [pscustomobject]@{ ProcessId = [int]$r.pid; SessionId = $session; ParentPid = [int]$r.parentPid; State = $state }
+        }
         else { Find-WorkerProcess $session }
     }
 }
@@ -108,7 +115,7 @@ function Find-WorkerProcess([string]$SessionId) {
         # not Get-Process's CommandLine on Windows: it asks WMI, once per process
         $line = if ($IsWindows) { [PSWorkerNative.Processes]::CommandLine($p.Id) } else { $p.CommandLine }
         if ($line -notmatch "-SessionId `"?$([regex]::Escape($SessionId))`"? -PipeName ") { continue }
-        [pscustomobject]@{ ProcessId = $p.Id; SessionId = $SessionId; ParentPid = [int][regex]::Match($line, '-ParentPid (\d+)').Groups[1].Value }
+        [pscustomobject]@{ ProcessId = $p.Id; SessionId = $SessionId; ParentPid = 0; State = 'no answer' }
     }
 }
 function New-WorkerProcess([string]$SessionId, [bool]$NoWorkerProfile) {
@@ -883,19 +890,13 @@ function Clear-Worker {
         $reason = $null
         if ($All) { $reason = '-All' }
         elseif ($proc.SessionId -eq $id) { "kept   pid=$($proc.ProcessId) session=$($proc.SessionId) (current session)"; continue }
+        # it may be mid-command, and its parent is unknown
+        elseif ($proc.State -eq 'no answer') { "kept   pid=$($proc.ProcessId) session=$($proc.SessionId) (no answer - not swept; use -All to force)"; continue }
         elseif ($proc.ParentPid -gt 0 -and -not (Get-Process -Id $proc.ParentPid -ErrorAction SilentlyContinue)) { $reason = 'owning Claude session gone' }
-        else {
-            # a busy one is mid-command and must not be killed
-            $alive = Send-Request @{ op = 'ping' } 6000 (Get-PipeName $proc.SessionId)
-            # Another session's idle worker under this same Claude: its session was cleared or it
-            # was started by id, and nothing else ends it before the idle limit.
-            $sameClaude = $claudePid -and $proc.ParentPid -eq $claudePid
-            $idle = $alive -and $alive.ok -and -not @($alive.running).Count -and -not @($alive.unclaimed).Count
-            if ($sameClaude -and $idle) { $reason = 'other session under this Claude, idle' }
-            elseif ($alive -and $alive.ok) { "kept   pid=$($proc.ProcessId) session=$($proc.SessionId) (responsive)"; continue }
-            elseif ($alive) { "kept   pid=$($proc.ProcessId) session=$($proc.SessionId) (busy - not swept; use -All to force)"; continue }
-            else { continue }   # ended meanwhile
-        }
+        # Another session's idle worker under this same Claude: its session was cleared or it was
+        # started by id, and nothing else ends it before the idle limit.
+        elseif ($claudePid -and $proc.ParentPid -eq $claudePid -and $proc.State -eq 'idle') { $reason = 'other session under this Claude, idle' }
+        else { "kept   pid=$($proc.ProcessId) session=$($proc.SessionId) ($($proc.State))"; continue }
         $tree = @(Get-ProcessTree $proc.ProcessId)
         Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
         Stop-ProcessTree $tree
