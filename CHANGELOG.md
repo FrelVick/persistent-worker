@@ -8,4 +8,4 @@ First public release.
 - Replies that carry partial output, line numbers and exit codes, and warn about silent mistakes: variables that
   differ only in case, a `$null` result, hidden columns.
 - SessionStart and SessionEnd hooks, a skill, and an installer that makes `pw` resolve under `-NoProfile`.
-- Windows and Linux.
+- Windows and Linux. On Windows the worker writes nothing to disk.

@@ -9,7 +9,6 @@
 Set-StrictMode -Off
 
 $script:WorkerScript = Join-Path $PSScriptRoot 'Worker.ps1'
-$script:StateDir = Join-Path $PSScriptRoot 'run'
 
 # Seven properties would auto-format as a list - one block per call, hundreds of lines into
 # a context this exists to keep small. Four keeps it a table; the rest stay reachable by name.
@@ -24,9 +23,9 @@ function Resolve-SessionId([string]$SessionId) {
 function Get-PipeName([string]$SessionId) { "ClaudePSWorker-$SessionId" }
 
 # The worker listens on a fresh pipe instance as soon as it accepts one, even while calls run, so
-# the first attempt normally connects at once. When it does not, the worker's state file decides:
-# none means no worker ($null, nothing was sent); one means it is starting or its loop is occupied,
-# and the connect waits. Never decided by enumerating \\.\pipe\, which disturbs the pipe itself.
+# the first attempt normally connects at once. When it does not, the worker's mutex decides: free
+# means no worker ($null, nothing was sent); held means it is starting or its loop is occupied, and
+# the connect waits.
 # 15 s: a choice, far above the 0.9 s a worker took to start when measured.
 function Send-Request([hashtable]$Request, [int]$WaitMs, [string]$Pipe, [int]$ConnectMs = 15000) {
     $session = $Pipe -replace '^ClaudePSWorker-', ''
@@ -39,10 +38,10 @@ function Send-Request([hashtable]$Request, [int]$WaitMs, [string]$Pipe, [int]$Co
     try {
         try { $client.Connect(0) }
         catch {
-            if (-not (Get-WorkerProcess $session)) { return $null }
+            if (-not (Test-WorkerLives $session)) { return $null }
             try { $client.Connect($ConnectMs) }
             catch {
-                if (-not (Get-WorkerProcess $session)) { return $null }
+                if (-not (Test-WorkerLives $session)) { return $null }
                 return [pscustomobject]@{ ok = $false; errors = @('worker process is present but did not accept a connection (busy or hung)') }
             }
         }
@@ -74,28 +73,42 @@ function Test-Worker([string]$SessionId) {
     $r
 }
 
-# Live workers, one session's or all, from the state files they hold open. A file whose process is
-# gone or was replaced (power loss, or a system that does not delete on a kill) is removed.
-function Get-WorkerProcess([string]$SessionId) {
-    if (-not [System.IO.Directory]::Exists($script:StateDir)) { return }
-    $files = if ($SessionId) { Join-Path $script:StateDir ([uri]::EscapeDataString($SessionId) + '.json') }
-             else { [System.IO.Directory]::GetFiles($script:StateDir, '*.json') }
-    foreach ($f in $files) {
-        if (-not [System.IO.File]::Exists($f)) { continue }
-        $reader = $null
-        try {
-            $reader = [System.IO.StreamReader]::new([System.IO.FileStream]::new($f, [System.IO.FileMode]::Open,
-                    [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete'))
-            $s = $reader.ReadToEnd() | ConvertFrom-Json
-        } catch { continue } finally { if ($reader) { $reader.Dispose() } }
-        if (-not $s) { continue }   # created, not yet written: that worker is not serving yet
-        $p = Get-Process -Id $s.pid -ErrorAction SilentlyContinue
-        $started = try { $p.StartTime.ToUniversalTime().Ticks } catch { 0 }   # a protected process does not say
-        if (-not $p -or [Math]::Abs($started - $s.startTicks) -gt [timespan]::TicksPerSecond) {
-            try { [System.IO.File]::Delete($f) } catch { }
-            continue
-        }
-        [pscustomobject]@{ ProcessId = [int]$s.pid; SessionId = $s.sessionId; ParentPid = [int]$s.parentPid }
+# A worker holds a mutex named after its session for as long as its process lives, killed included:
+# the system frees it. Taking it here therefore means that no worker exists.
+function Test-WorkerLives([string]$SessionId) {
+    $mutex = $null
+    try {
+        if (-not [System.Threading.Mutex]::TryOpenExisting("Global\$(Get-PipeName $SessionId)", [ref]$mutex)) { return $false }
+        if (-not $mutex.WaitOne(0)) { return $true }
+        $mutex.ReleaseMutex()
+        $false
+    }
+    catch [System.Threading.AbandonedMutexException] { $mutex.ReleaseMutex(); $false }   # killed; the wait took it over
+    catch [System.UnauthorizedAccessException] { $true }   # exists, but belongs to an elevated worker
+    finally { if ($mutex) { $mutex.Dispose() } }
+}
+
+# Every live worker: the pipes name the sessions, each worker says the rest itself. One that does not
+# answer is found by its command line.
+function Get-WorkerProcess {
+    $folder, $prefix = if ($IsWindows) { '\\.\pipe\', '' } else { [System.IO.Path]::GetTempPath(), 'CoreFxPipe_' }
+    $start = $prefix + (Get-PipeName '')
+    $sessions = [System.IO.Directory]::GetFiles($folder, "$start*") |
+        ForEach-Object { [System.IO.Path]::GetFileName($_).Substring($start.Length) } | Sort-Object -Unique
+    foreach ($session in $sessions) {
+        $r = Send-Request @{ op = 'ping' } 1500 (Get-PipeName $session) -ConnectMs 1800
+        if (-not $r) { continue }   # ended; off Windows a killed worker leaves its socket file behind
+        if ($r.ok) { [pscustomobject]@{ ProcessId = [int]$r.pid; SessionId = $session; ParentPid = [int]$r.parentPid } }
+        else { Find-WorkerProcess $session }
+    }
+}
+function Find-WorkerProcess([string]$SessionId) {
+    if ($IsWindows) { Import-ProcessNative }
+    foreach ($p in Get-Process pwsh -ErrorAction SilentlyContinue) {
+        # not Get-Process's CommandLine on Windows: it asks WMI, once per process
+        $line = if ($IsWindows) { [PSWorkerNative.Processes]::CommandLine($p.Id) } else { $p.CommandLine }
+        if ($line -notmatch "-SessionId `"?$([regex]::Escape($SessionId))`"? -PipeName ") { continue }
+        [pscustomobject]@{ ProcessId = $p.Id; SessionId = $SessionId; ParentPid = [int][regex]::Match($line, '-ParentPid (\d+)').Groups[1].Value }
     }
 }
 function New-WorkerProcess([string]$SessionId, [bool]$NoWorkerProfile) {
@@ -127,9 +140,13 @@ function New-WorkerProcess([string]$SessionId, [bool]$NoWorkerProfile) {
 function Get-ParentMap {
     if (-not $IsWindows) {
         $map = [System.Collections.Generic.Dictionary[int, int]]::new()
-        foreach ($row in (& ps -A -o 'pid=,ppid=')) { $c, $p = -split $row; $map[[int]$c] = [int]$p }
+        foreach ($row in (& /bin/ps -A -o 'pid=,ppid=')) { $c, $p = -split $row; $map[[int]$c] = [int]$p }
         return $map
     }
+    Import-ProcessNative
+    [PSWorkerNative.Processes]::Parents()
+}
+function Import-ProcessNative {
     if (-not ('PSWorkerNative.Processes' -as [type])) {
         Add-Type -TypeDefinition @"
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
@@ -152,11 +169,26 @@ namespace PSWorkerNative {
             } finally { CloseHandle(h); }
             return map;
         }
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int kind, IntPtr buffer, int size, out int needed);
+        public static string CommandLine(int pid) {
+            IntPtr h = OpenProcess(0x1000, false, pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+            if (h == IntPtr.Zero) return null;
+            IntPtr buffer = IntPtr.Zero;
+            try {
+                int size;
+                NtQueryInformationProcess(h, 60, IntPtr.Zero, 0, out size);   // ProcessCommandLineInformation
+                if (size <= 0) return null;
+                buffer = Marshal.AllocHGlobal(size);
+                if (NtQueryInformationProcess(h, 60, buffer, size, out size) != 0) return null;
+                // a UNICODE_STRING: length in bytes, then the text's address
+                return Marshal.PtrToStringUni(Marshal.ReadIntPtr(buffer, IntPtr.Size), (ushort)Marshal.ReadInt16(buffer) / 2);
+            } finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); CloseHandle(h); }
+        }
     }
 }
 "@
     }
-    [PSWorkerNative.Processes]::Parents()
 }
 
 # Processes a worker's calls started (Start-Job children, native exes) are found by parent pid.
@@ -221,7 +253,7 @@ function Remove-WorkerProcess([string]$SessionId) {
     # absent, busy, or hung: sweep only this session's worker process. A busy worker is
     # killed outright rather than waited on - the session is ending, so whatever it was
     # mid-running (a pac/az call, a Start-Job) is abandoned, same as any other timeout.
-    $stale = @(Get-WorkerProcess $SessionId)
+    $stale = @(if ($ping) { Find-WorkerProcess $SessionId })
     foreach ($s in $stale) {
         $tree = @(Get-ProcessTree $s.ProcessId)
         Stop-Process -Id $s.ProcessId -Force -ErrorAction SilentlyContinue
@@ -803,8 +835,8 @@ function Restart-Worker {
 
 <#
 .SYNOPSIS
-  Sweep workers whose Claude session is gone or whose pipe has died, and idle workers of other
-  sessions under this same Claude process.
+  Sweep workers whose Claude session is gone, and idle workers of other sessions under this same
+  Claude process.
 .DESCRIPTION
   The last rule catches a cleared session's worker whose SessionEnd hook did not stop it, and a
   worker started with Start-Worker -SessionId, which this sweeps once it is idle. A worker with a
@@ -862,7 +894,7 @@ function Clear-Worker {
             if ($sameClaude -and $idle) { $reason = 'other session under this Claude, idle' }
             elseif ($alive -and $alive.ok) { "kept   pid=$($proc.ProcessId) session=$($proc.SessionId) (responsive)"; continue }
             elseif ($alive) { "kept   pid=$($proc.ProcessId) session=$($proc.SessionId) (busy - not swept; use -All to force)"; continue }
-            else { $reason = 'pipe gone' }
+            else { continue }   # ended meanwhile
         }
         $tree = @(Get-ProcessTree $proc.ProcessId)
         Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
@@ -897,6 +929,7 @@ function Clear-Worker {
 #>
 function Invoke-WorkerHook {
     [CmdletBinding()]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidAssignmentToAutomaticVariable', 'Event', Justification = 'A parameter; no event action runs here')]
     param([Parameter(Mandatory)][ValidateSet('start', 'end')][string]$Event)
 
     $id = $null; $source = $null

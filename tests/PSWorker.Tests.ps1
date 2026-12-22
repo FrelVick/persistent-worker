@@ -2,9 +2,12 @@
 # calling session's worker is never touched. Pester 3.4 to 4 syntax. Run through ./check.ps1.
 
 $modulePath = Join-Path $PSScriptRoot '..\module\PSWorker\PSWorker.psd1' | Resolve-Path | ForEach-Object Path
-$runFolder = Join-Path (Split-Path $modulePath) 'run'
 Import-Module $modulePath -Force
 $sid = "pester-$PID"
+# This process plays Claude: its workers end with it, and no other session's sweep takes them for idle ones.
+$env:CLAUDE_PID = $PID
+# or listing the workers would make the calling session's own worker adopt this process
+$env:CLAUDE_CODE_SESSION_ID = $null
 
 # One call: its text, console stderr, warnings, errors and exit code.
 function Invoke-Probe([scriptblock]$Block, [hashtable]$With = @{}) {
@@ -17,6 +20,16 @@ function Invoke-Probe([scriptblock]$Block, [hashtable]$With = @{}) {
         Warnings = @($all | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message })
         Stderr   = $sw.ToString().Trim()
     }
+}
+
+# Is there a worker, as the client decides it when nothing answers.
+function Test-Lives([string]$Session) { & (Get-Module PSWorker) { Test-WorkerLives $args[0] } $Session }
+function Suspend-Process([int]$Id) {
+    if (-not $IsWindows) { /bin/kill -STOP $Id; return }
+    if (-not ('PSWorkerTest.Nt' -as [type])) {
+        Add-Type -Namespace PSWorkerTest -Name Nt -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(System.IntPtr h);'
+    }
+    $null = [PSWorkerTest.Nt]::NtSuspendProcess((Get-Process -Id $Id).Handle)
 }
 
 $null = Start-Worker -SessionId $sid
@@ -163,7 +176,7 @@ try {
     }
 
     Describe 'finding and ending a worker' {
-        It 'finds this worker by its state file' {
+        It 'lists this worker' {
             $w = @(Get-Worker -All | Where-Object SessionId -eq $sid)
             $w.Count | Should Be 1
             $w[0].ProcessId | Should Be $PwLastResult.WorkerPid
@@ -175,14 +188,11 @@ try {
             "$($e[0])" | Should Match 'no worker for session'
             "$(@(Invoke-Worker -Collect -SessionId "none-$PID" 2>&1)[0])" | Should Match 'nothing to collect'
         }
-        It 'removes a state file whose process is gone' {
-            $f = Join-Path $runFolder "stale-$PID.json"
-            '{"sessionId":"stale","pid":4,"parentPid":0,"startTicks":638000000000000000}' | Set-Content $f
-            @(Get-Worker -All | Where-Object SessionId -eq 'stale').Count | Should Be 0
-            Test-Path $f | Should Be $false
+        It 'writes nothing beside the module' {
+            @(Get-ChildItem (Split-Path $modulePath)).Count | Should Be 4
         }
         It 'ends with one worker when two calls start it at once, and restarts, stops and is killed cleanly' {
-            $race = "race-$PID"; $file = Join-Path $runFolder "$race.json"
+            $race = "race-$PID"
             $jobs = 1..2 | ForEach-Object { Start-ThreadJob { Import-Module $using:modulePath; Start-Worker -SessionId $using:race } }
             $out = @($jobs | Wait-Job -Timeout 40 | Receive-Job); $jobs | Remove-Job -Force
             $out.Count | Should Be 2
@@ -192,17 +202,28 @@ try {
             Restart-Worker -SessionId $race | Should Match '^restarted worker'
             Get-Process -Id $child -ErrorAction SilentlyContinue | Should BeNullOrEmpty
             Stop-Worker -SessionId $race | Should Match 'graceful'
-            Test-Path $file | Should Be $false
+            Get-Worker -SessionId $race | Should Be 'no worker for this session'
+            Test-Lives $race | Should Be $false
             $null = Start-Worker -SessionId $race
+            Test-Lives $race | Should Be $true
             $w = Get-Worker -All | Where-Object SessionId -eq $race
             $p = Get-Process -Id $w.ProcessId; $p.Kill(); $null = $p.WaitForExit(5000)
-            # Windows deletes the state file with the process; elsewhere the next read does
-            if ($IsWindows) { Test-Path $file | Should Be $false }
+            Test-Lives $race | Should Be $false
             @(Get-Worker -All | Where-Object SessionId -eq $race).Count | Should Be 0
-            Test-Path $file | Should Be $false
+            Start-Worker -SessionId $race | Should Match '^started'
+            Stop-Worker -SessionId $race | Should Match 'graceful'
+        }
+        It 'finds and stops a frozen worker, which cannot answer' {
+            $frozen = "frozen-$PID"
+            $null = Start-Worker -SessionId $frozen
+            $id = (Get-Worker -All | Where-Object SessionId -eq $frozen).ProcessId
+            Suspend-Process $id
+            Test-Lives $frozen | Should Be $true
+            Stop-Worker -SessionId $frozen | Should Match "force-killed $id"
+            $null = (Get-Process -Id $id -ErrorAction SilentlyContinue)?.WaitForExit(5000)
+            Get-Process -Id $id -ErrorAction SilentlyContinue | Should BeNullOrEmpty
         }
     }
-
     Describe 'results' {
         It 'gives unrelated shapes their own tables' {
             $r = Invoke-Probe { [pscustomobject]@{ A = 1 }; [pscustomobject]@{ B = 2; C = 3 } }

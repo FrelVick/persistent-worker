@@ -49,8 +49,11 @@ $checks = [ordered]@{
     }
     analyzer = {
         if (-not (Get-Module PSScriptAnalyzer -ListAvailable)) { throw [NotRun]'PSScriptAnalyzer is not installed' }
+        # the tests' scriptblocks run in the worker, and some hold a mistake on purpose
+        $notForTests = 'PSUseDeclaredVarsMoreThanAssignments', 'PSReviewUnusedParameter', 'PSAvoidAssignmentToAutomaticVariable'
         foreach ($f in Get-RepoFile '\.(ps1|psm1|psd1)$') {
             Invoke-ScriptAnalyzer -Path (Join-Path $root $f) -Settings (Join-Path $root 'PSScriptAnalyzerSettings.psd1') |
+                Where-Object { $f -notlike 'tests/*' -or $_.RuleName -notin $notForTests } |
                 ForEach-Object { "${f}:$($_.Line) $($_.RuleName) $($_.Message)" }
         }
     }

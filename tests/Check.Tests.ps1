@@ -8,6 +8,7 @@ function Reset-Copy {
     if (Test-Path $copy) { Remove-Item $copy -Recurse -Force }
     $null = New-Item -ItemType Directory $copy
     foreach ($f in git -C $repo ls-files --cached --others --exclude-standard) {
+        if (-not (Test-Path (Join-Path $repo $f))) { continue }   # deleted, not yet committed
         $to = Join-Path $copy $f
         $null = New-Item -ItemType Directory -Force (Split-Path $to)
         Copy-Item (Join-Path $repo $f) $to

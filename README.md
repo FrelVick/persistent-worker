@@ -58,9 +58,8 @@ How the worker behaves:
   Pass secrets with `$using:x` or `-ArgumentList`, whose values are not kept, never as literals in the code.
 - It exits when its Claude Code process exits, on SessionEnd, or after 120 idle minutes, and kills the
   processes its calls started, unless something started them outside its process tree.
-- It keeps one small state file while it runs, `module/PSWorker/run/<session id>.json`: its process id,
-  start time and parent. On Linux it also leaves `pwsh-worker-<session id>.out`, `.err` and `.lock` in the
-  temp folder.
+- On Windows it writes nothing to disk. On Linux its output streams go to `pwsh-worker-<session id>.out` and
+  `.err` in the temp folder, where the system also keeps its socket and .NET its lock.
 
 ## Commands
 

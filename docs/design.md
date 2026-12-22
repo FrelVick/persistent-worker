@@ -11,15 +11,14 @@ does, so `install.ps1` writes a one-file manifest whose `RootModule` is the abso
 - A local named pipe, `\\.\pipe\ClaudePSWorker-<session id>`, one JSON line per request, one connection per
   request. A new pipe instance listens as soon as one is accepted, so a client waiting on a long call never
   blocks another.
-- `run/<session id>.json` beside `Worker.ps1` says which process serves a session: pid, start time, parent pid.
-  The worker holds it open and only one process can, so two calls starting a worker at once end with one.
-  Windows deletes it when the process ends, killed included. On Linux a lock file in the temp folder does the
-  excluding, and a killed worker's state file stays until the next read finds its process gone. Each copy of
-  the module lists only its own workers, but reaches any worker by its pipe.
-- A failed connect with no state file means there is no worker, and nothing was sent. With one, the client waits
-  up to 15 s, then reports the worker as hung.
-- Parent pids come from a Toolhelp snapshot, or `ps` on Linux, not `Win32_Process`: a query of that class was
-  seen to take 5-6 s.
+- A worker holds a named mutex, `Global\ClaudePSWorker-<session id>`, while its process lives; the system frees it
+  when the process ends, killed included. Only one process can hold it, so two calls starting a worker at once
+  end with one.
+- When a connect fails and the mutex is free, there is no worker and nothing was sent. When it is held, the client
+  waits up to 15 s, then reports the worker as hung.
+- Nothing on disk says which workers exist. The pipe names give the sessions, each worker reports its own pid and
+  parent, and one that does not answer is found by its command line.- Parent pids come from a Toolhelp snapshot, or `ps` on Linux, and a command line from the process itself, not from
+  `Win32_Process`: a query of that class was seen to take 5-6 s.
 - The worker is one thread sleeping in `WaitHandle.WaitAny` on a client connecting, the parent Claude process
   exiting, and each running call finishing. Reading a request, writing a reply and reading the client's `ack`
   are async tasks with deadlines, so no client can hold the loop. A reply counts as delivered only on the ack.

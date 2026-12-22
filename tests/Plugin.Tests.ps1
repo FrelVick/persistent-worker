@@ -12,17 +12,17 @@ $null = New-Item -ItemType Directory $modules -Force
 foreach ($v in 'old', 'new') {
     $null = New-Item -ItemType Directory (Join-Path $temp $v)
     foreach ($part in 'module', 'hooks', 'install.ps1') { Copy-Item (Join-Path $repo $part) (Join-Path $temp $v) -Recurse }
-    $state = Join-Path $temp "$v/module/PSWorker/run"
-    if (Test-Path $state) { Remove-Item $state -Recurse -Force }
 }
+# this process plays Claude, so the sweep in the hook sees no other session's worker as its own
+$env:CLAUDE_PID = $PID
 $keepPath = $env:PSModulePath; $keepId = $env:CLAUDE_CODE_SESSION_ID
 $env:PSModulePath = $modules + [System.IO.Path]::PathSeparator + $env:PSModulePath
 $env:CLAUDE_CODE_SESSION_ID = $id
 
 function Invoke-Pwsh([string]$Code) { (pwsh -NoProfile -NonInteractive -Command $Code 2>&1 | Out-String).Trim() }
 function Install-Copy([string]$Version, [string[]]$With) { (pwsh -NoProfile -File (Join-Path $temp "$Version/install.ps1") @With 2>&1 | Out-String).Trim() }
-function Invoke-Hook([string]$Version, [string]$Event, [string]$Payload) {
-    ($Payload | pwsh -NoProfile -NonInteractive -File (Join-Path $temp "$Version/hooks/worker-hook.ps1") $Event 2>&1 | Out-String).Trim()
+function Invoke-Hook([string]$Version, [string]$When, [string]$Payload) {
+    ($Payload | pwsh -NoProfile -NonInteractive -File (Join-Path $temp "$Version/hooks/worker-hook.ps1") $When 2>&1 | Out-String).Trim()
 }
 function Get-Payload([string]$Source) { @{ session_id = $id; source = $Source } | ConvertTo-Json -Compress }
 

@@ -24,53 +24,20 @@ $MaxSideLanes = 4
 # UTF-8 of git, node or a child pwsh arrives garbled and a pattern holding such text never matches.
 try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
 
-# --- the worker's state file ----------------------------------------------
-# Says which process serves this session, so nobody has to search the process list. Held open for
-# the worker's life and deleted by the system when the process ends, however it ends. Only one
-# process can hold it: of two workers started at once for a session, the second one leaves.
-# The retries, 2 s in all, cover a holder that has ended and whose handles are still being closed;
-# waiting on a living one would make this process its successor long after its caller moved on.
-# Off Windows two writers may open the state file together, FileShare.Read or not; only FileShare.None
-# is a lock between processes there. So a lock file, released by the system when the process ends,
-# decides, and the state file goes on a normal exit but survives a kill until the next read.
-$self = [System.Diagnostics.Process]::GetCurrentProcess()
-$null = [System.IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'run'))
-$statePath = Join-Path $PSScriptRoot 'run' ([uri]::EscapeDataString($SessionId) + '.json')
-$stateFile = $null
-$lockFile = $null
-$lockPath = Join-Path ([System.IO.Path]::GetTempPath()) "pwsh-worker-$SessionId.lock"
+# --- one worker per session ------------------------------------------------
+# Held for the life of the process and freed by the system when it ends, however it ends: this is how
+# a caller knows that the session has a worker. Of two workers started at once, the second leaves as
+# soon as the first one answers. The wait, 2 s in all, covers a holder that is just ending; taking
+# over from a living one later would leave a worker nobody asked for.
+$mutex = [System.Threading.Mutex]::new($false, "Global\$PipeName")
+$mine = $false
 foreach ($try in 1..40) {
-    try {
-        if (-not $IsWindows -and -not $lockFile) {
-            $lockFile = [System.IO.FileStream]::new($lockPath, [System.IO.FileMode]::OpenOrCreate,
-                [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-        }
-        $stateFile = [System.IO.FileStream]::new($statePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite,
-            [System.IO.FileShare]::Read, 1024, [System.IO.FileOptions]::DeleteOnClose)
-        break
-    } catch {
-        $holder = try {
-            $r = [System.IO.StreamReader]::new([System.IO.FileStream]::new($statePath, [System.IO.FileMode]::Open,
-                    [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete'))
-            try { ($r.ReadToEnd() | ConvertFrom-Json).pid } finally { $r.Dispose() }
-        } catch { $null }
-        if ($holder -and (Get-Process -Id $holder -ErrorAction SilentlyContinue)) { break }
-        Start-Sleep -Milliseconds 50
-    }
+    $probe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut)
+    try { $probe.Connect(0); break } catch { } finally { $probe.Dispose() }
+    try { $mine = $mutex.WaitOne(50) } catch [System.Threading.AbandonedMutexException] { $mine = $true }
+    if ($mine) { break }
 }
-if (-not $stateFile) { [System.Environment]::Exit(1) }
-
-# Padded to one length, so a rewrite is a single write over the old text.
-function Write-StateFile {
-    $json = ([ordered]@{ sessionId = $SessionId; pid = $PID; parentPid = $ParentPid
-            startTicks = $self.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json -Compress).PadRight(512)
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-    $stateFile.Position = 0
-    $stateFile.Write($bytes, 0, $bytes.Length)
-    $stateFile.Flush()
-}
-Write-StateFile
-
+if (-not $mine) { [System.Environment]::Exit(1) }
 # --- the persistent execution context -------------------------------------
 $init = @'
 $ProgressPreference = 'SilentlyContinue'
@@ -252,7 +219,7 @@ function Copy-Result($Result) {
     $c
 }
 
-function Get-TimeoutMs($Request) {
+function Get-WaitLimit($Request) {
     if ($null -ne $Request.timeoutMs) { [Math]::Max(0, [int]$Request.timeoutMs) } else { 100000 }
 }
 
@@ -578,7 +545,7 @@ function Invoke-Exec([hashtable]$Conn, $req) {
                     "BUSY - $what running (call $($busy.id), ${ago}s); nothing was run. 'pw -Collect -Id $($busy.id)' waits for it; 'pw -Stop -Id $($busy.id)' stops it.") })
     }
 
-    $t = Get-TimeoutMs $req
+    $t = Get-WaitLimit $req
     $d = if ($req.depth) { [int]$req.depth } else { 4 }
     $a = if ($null -ne $req.args) { @($req.args) } else { @() }
     $u = if ($null -ne $req.using) { @($req.using) } else { @() }
@@ -609,7 +576,7 @@ function Invoke-Exec([hashtable]$Conn, $req) {
 }
 
 function Invoke-Collect([hashtable]$Conn, $req) {
-    $t = Get-TimeoutMs $req
+    $t = Get-WaitLimit $req
     $id = if ($req.id) { [int]$req.id } else { 0 }
     if (-not $id -and $req.stop) {
         # a stop without an id targets a running call only - never a held or re-read result
@@ -658,7 +625,7 @@ function Invoke-Request([hashtable]$Conn, [string]$Line) {
     if ($req.parentPid -and [int]$req.parentPid -gt 0 -and [int]$req.parentPid -ne $ParentPid) {
         $old = $ParentPid
         $script:ParentPid = [int]$req.parentPid
-        if ($h = Get-ParentHandle) { $script:parentHandle = $h; $workerInfo.parentPid = $ParentPid; Write-StateFile }
+        if ($h = Get-ParentHandle) { $script:parentHandle = $h; $workerInfo.parentPid = $ParentPid }
         else { $script:ParentPid = $old }
     }
     # Only use counts toward the idle limit. A ping, a history read or a sweep's liveness check
@@ -748,5 +715,4 @@ try {
 } catch { }
 # Environment.Exit, not `exit`: with calls still running, `exit 0` left the process alive past
 # the caller's 1.5 s shutdown wait. No runspace is closed first - that could block the same way.
-if (-not $IsWindows) { try { $stateFile.Dispose() } catch { } }   # deletes it; on Windows the exit does
 [System.Environment]::Exit(0)
