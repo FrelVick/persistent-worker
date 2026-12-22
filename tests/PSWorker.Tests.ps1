@@ -23,7 +23,7 @@ function Invoke-Probe([scriptblock]$Block, [hashtable]$With = @{}) {
 }
 
 # Is there a worker, as the client decides it when nothing answers.
-function Test-Lives([string]$Session) { & (Get-Module PSWorker) { Test-WorkerLives $args[0] } $Session }
+function Test-Alive([string]$Session) { & (Get-Module PSWorker) { Test-WorkerAlive $args[0] } $Session }
 function Suspend-Process([int]$Id) {
     if (-not $IsWindows) { /bin/kill -STOP $Id; return }
     if (-not ('PSWorkerTest.Nt' -as [type])) {
@@ -203,12 +203,12 @@ try {
             Get-Process -Id $child -ErrorAction SilentlyContinue | Should BeNullOrEmpty
             Stop-Worker -SessionId $race | Should Match 'graceful'
             Get-Worker -SessionId $race | Should Be 'no worker for this session'
-            Test-Lives $race | Should Be $false
+            Test-Alive $race | Should Be $false
             $null = Start-Worker -SessionId $race
-            Test-Lives $race | Should Be $true
+            Test-Alive $race | Should Be $true
             $w = Get-Worker -All | Where-Object SessionId -eq $race
             $p = Get-Process -Id $w.ProcessId; $p.Kill(); $null = $p.WaitForExit(5000)
-            Test-Lives $race | Should Be $false
+            Test-Alive $race | Should Be $false
             @(Get-Worker -All | Where-Object SessionId -eq $race).Count | Should Be 0
             Start-Worker -SessionId $race | Should Match '^started'
             Stop-Worker -SessionId $race | Should Match 'graceful'
@@ -218,7 +218,7 @@ try {
             $null = Start-Worker -SessionId $frozen
             $id = (Get-Worker -All | Where-Object SessionId -eq $frozen).ProcessId
             Suspend-Process $id
-            Test-Lives $frozen | Should Be $true
+            Test-Alive $frozen | Should Be $true
             Stop-Worker -SessionId $frozen | Should Match "force-killed $id"
             $null = (Get-Process -Id $id -ErrorAction SilentlyContinue)?.WaitForExit(5000)
             Get-Process -Id $id -ErrorAction SilentlyContinue | Should BeNullOrEmpty

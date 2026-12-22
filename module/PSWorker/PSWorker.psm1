@@ -38,10 +38,10 @@ function Send-Request([hashtable]$Request, [int]$WaitMs, [string]$Pipe, [int]$Co
     try {
         try { $client.Connect(0) }
         catch {
-            if (-not (Test-WorkerLives $session)) { return $null }
+            if (-not (Test-WorkerAlive $session)) { return $null }
             try { $client.Connect($ConnectMs) }
             catch {
-                if (-not (Test-WorkerLives $session)) { return $null }
+                if (-not (Test-WorkerAlive $session)) { return $null }
                 return [pscustomobject]@{ ok = $false; errors = @('worker process is present but did not accept a connection (busy or hung)') }
             }
         }
@@ -75,7 +75,7 @@ function Test-Worker([string]$SessionId) {
 
 # A worker holds a mutex named after its session for as long as its process lives, killed included:
 # the system frees it. Taking it here therefore means that no worker exists.
-function Test-WorkerLives([string]$SessionId) {
+function Test-WorkerAlive([string]$SessionId) {
     $mutex = $null
     try {
         if (-not [System.Threading.Mutex]::TryOpenExisting("Global\$(Get-PipeName $SessionId)", [ref]$mutex)) { return $false }
