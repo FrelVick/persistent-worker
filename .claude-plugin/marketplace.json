@@ -1,0 +1,12 @@
+{
+  "name": "persistent-worker",
+  "description": "One persistent PowerShell runspace per Claude Code session.",
+  "owner": { "name": "Viktor Frelikh", "email": "frelvick2@gmail.com" },
+  "plugins": [
+    {
+      "name": "persistent-worker",
+      "source": "./",
+      "description": "Persistent worker for token economy: one long-lived PowerShell runspace per Claude Code session, so state survives between tool calls instead of being rebuilt."
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "persistent-worker",
+  "version": "1.3.0",
+  "description": "Persistent worker for token economy: pw { ... } runs PowerShell in one long-lived runspace per Claude Code session, so variables, sign-ins and parsed data survive between tool calls instead of being rebuilt.",
+  "author": { "name": "Viktor Frelikh", "email": "frelvick2@gmail.com", "url": "https://github.com/FrelVick" },
+  "homepage": "https://github.com/FrelVick/persistent-worker#readme",
+  "repository": "https://github.com/FrelVick/persistent-worker",
+  "license": "MIT",
+  "keywords": ["powershell", "pwsh", "persistent-session", "token-economy", "runspace"]
+}
